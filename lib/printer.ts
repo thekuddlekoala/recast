@@ -1,6 +1,6 @@
 import invariant from "tiny-invariant";
 import * as types from "ast-types";
-import { printComments, printTrailingComments } from "./comments";
+import { isInLoopHead, printComments } from "./comments";
 import FastPath, { FastPathInstance } from "./fast-path";
 import { concat, fromString, fromVerbatimString, Lines } from "./lines";
 import {
@@ -18,6 +18,9 @@ const isObject = types.builtInTypes.object;
 export interface PrintOptions {
   includeComments?: boolean;
   avoidRootParens?: boolean;
+  // Whether to add the semicolon that a clause may be missing if its original
+  // source is reused.
+  addClauseSemicolon?: boolean;
 }
 
 export type PrintFunction = (path: FastPathInstance) => Lines;
@@ -167,7 +170,9 @@ const Printer = function Printer(this: PrinterType, userConfig?: Options) {
         // moved from elsewhere in the AST. The print function is the
         // right choice because it gives us the opportunity to reprint
         // such nodes using their original source.
-        reprinter(print)
+        options.addClauseSemicolon && isClause(path)
+        ? reprintClause(path, reprinter, print)
+        : reprinter(print)
       : genericPrint(
           path,
           config,
@@ -175,6 +180,7 @@ const Printer = function Printer(this: PrinterType, userConfig?: Options) {
           makePrintFunctionWith(options, {
             includeComments: true,
             avoidRootParens: false,
+            addClauseSemicolon: true,
           }),
         );
 
@@ -308,8 +314,6 @@ function genericPrintNoParens(
   namedTypes.Printable.assert(n);
 
   const parts: (string | Lines)[] = [];
-  const printBody = (bodyPath: FastPathInstance) =>
-    printClause(bodyPath, options, print);
 
   switch (n.type) {
     case "File":
@@ -355,12 +359,8 @@ function genericPrintNoParens(
     }
 
     case "Noop": // Babel extension.
-      return fromString("");
-
     case "EmptyStatement":
-      // Only a list of statements can do without the semicolon, not the body of
-      // a loop or a branch of an if statement.
-      return fromString(typeof path.getName() === "string" ? ";" : "");
+      return fromString(isClause(path) ? ";" : "");
 
     case "ExpressionStatement":
       return concat([path.call(print, "expression"), ";"]);
@@ -1200,20 +1200,8 @@ function genericPrintNoParens(
       }
 
       // We generally want to terminate all variable declarations with a
-      // semicolon, except when they are children of for loops.
-      const parentNode = path.getParentNode();
-      if (
-        !namedTypes.ForStatement.check(parentNode) &&
-        !namedTypes.ForInStatement.check(parentNode) &&
-        !(
-          namedTypes.ForOfStatement &&
-          namedTypes.ForOfStatement.check(parentNode)
-        ) &&
-        !(
-          namedTypes.ForAwaitStatement &&
-          namedTypes.ForAwaitStatement.check(parentNode)
-        )
-      ) {
+      // semicolon, except when they are in the head of a for loop.
+      if (!isInLoopHead(path)) {
         parts.push(";");
       }
 
@@ -1237,20 +1225,17 @@ function genericPrintNoParens(
       ]);
 
     case "IfStatement": {
-      const con =
-        n.alternate && util.hasDanglingElse(n.consequent)
-          ? concat([
-              " {\n",
-              path.call(print, "consequent").indent(options.tabWidth),
-              "\n}",
-            ])
-          : path.call(printBody, "consequent");
+      let con = path.call(print, "consequent");
+      if (n.alternate && util.hasDanglingElse(n.consequent)) {
+        con = concat(["{\n", con.indent(options.tabWidth), "\n}"]);
+      }
+      con = adjustClause(con, options);
       parts.push("if (", path.call(print, "test"), ")", con);
 
       if (n.alternate)
         parts.push(
           endsWithBrace(con) ? " else" : "\nelse",
-          path.call(printBody, "alternate"),
+          adjustClause(path.call(print, "alternate"), options),
         );
 
       return concat(parts);
@@ -1265,7 +1250,7 @@ function genericPrintNoParens(
         .join([init, path.call(print, "test"), path.call(print, "update")])
         .indentTail(forParen.length);
       const head = concat([forParen, indented, ")"]);
-      let clause = path.call(printBody, "body");
+      let clause = adjustClause(path.call(print, "body"), options);
 
       parts.push(head);
 
@@ -1284,7 +1269,7 @@ function genericPrintNoParens(
         "while (",
         path.call(print, "test"),
         ")",
-        path.call(printBody, "body"),
+        adjustClause(path.call(print, "body"), options),
       ]);
 
     case "ForInStatement":
@@ -1295,7 +1280,7 @@ function genericPrintNoParens(
         " in ",
         path.call(print, "right"),
         ")",
-        path.call(printBody, "body"),
+        adjustClause(path.call(print, "body"), options),
       ]);
 
     case "ForOfStatement":
@@ -1312,13 +1297,16 @@ function genericPrintNoParens(
         " of ",
         path.call(print, "right"),
         ")",
-        path.call(printBody, "body"),
+        adjustClause(path.call(print, "body"), options),
       );
 
       return concat(parts);
 
     case "DoWhileStatement": {
-      const doBody = concat(["do", path.call(printBody, "body")]);
+      const doBody = concat([
+        "do",
+        adjustClause(path.call(print, "body"), options),
+      ]);
 
       parts.push(doBody);
 
@@ -3560,74 +3548,84 @@ function printVariance(path: FastPathInstance, print: PrintFunction) {
   }, "variance");
 }
 
-// Prints the body of a loop or a branch of an if statement.
-function printClause(
-  path: FastPathInstance,
-  options: NormalizedOptions,
-  print: PrintFunction,
-) {
-  const clause = addMissingSemicolon(path, print(path), print);
-
+function adjustClause(clause: Lines, options: NormalizedOptions) {
   if (clause.length > 1 || clause.charAt(clause.firstPos()) === "{") {
     return concat([" ", clause]);
   }
 
-  return concat(["\n", clause.indent(options.tabWidth)]);
+  // The body of a loop may have been removed.
+  const statement = clause.isEmpty() ? fromString(";") : clause;
+  return concat(["\n", statement.indent(options.tabWidth)]);
 }
 
-// A statement reused from the original source may have no semicolon. Adds it at
-// the end of the code, so before any trailing comments.
-function addMissingSemicolon(
+// Checks whether a statement is a branch of an if statement or the body of a
+// loop or label. It needs its semicolon there, unlike in a list of statements.
+function isClause(path: FastPathInstance) {
+  return ["consequent", "alternate", "body"].includes(path.getName() as string);
+}
+
+// Reuses the original source of a clause, which may have no semicolon.
+function reprintClause(
   path: FastPathInstance,
-  lines: Lines,
-  print: PrintFunction,
-  end = lines.lastPos(),
+  reprinter: (print: ReprintFunction) => Lines,
+  print: ReprintFunction,
 ): Lines {
-  const comments = printTrailingComments(path, print);
-  const line = end.line - comments.length + 1;
-  const column = line < end.line ? lines.getLineLength(line) : end.column;
-  const codeEnd = { line, column: column - comments.getLineLength(1) };
-
   const node = path.getValue();
+  let isEndReused = true;
+
+  const lines = reprinter((newPath, options) => {
+    if (!endsWithStatement(node, newPath)) {
+      return print(newPath, options);
+    }
+
+    // The new end may have comments, which its semicolon has to go before.
+    isEndReused = false;
+    return print(newPath, { ...options, addClauseSemicolon: true });
+  });
+
+  return isEndReused &&
+    endsWithSemicolon(node) &&
+    lastNonSpaceCharacter(lines) !== ";"
+    ? concat([lines, ";"])
+    : lines;
+}
+
+// Checks whether a statement ends with another one that is nested in it, such as
+// the body of a loop.
+function endsWithStatement(node: any, nestedPath: FastPathInstance) {
+  const { stack } = nestedPath;
+  for (let i = stack.length - 1; i > 0; i -= 2) {
+    if (stack[i] === node) return true;
+    if (stack[i - 1] !== util.getLastChildStatement(stack[i - 2])) return false;
+  }
+  return false;
+}
+
+function endsWithSemicolon(node: any): boolean {
   const lastChild = util.getLastChildStatement(node);
-  if (lastChild) {
-    return path.call(
-      (childPath) => addMissingSemicolon(childPath, lines, print, codeEnd),
-      lastChild,
-    );
-  }
+  if (lastChild) return endsWithSemicolon(node[lastChild]);
 
-  const lastChar = lastNonSpaceCharacter(lines, codeEnd);
-  // A brace ends a block, unless it belongs to an expression.
-  if (lastChar === ";" || (lastChar === "}" && !endsWithExpression(node))) {
-    return lines;
+  switch (node?.type) {
+    case "BreakStatement":
+    case "ContinueStatement":
+    case "DebuggerStatement":
+    case "DoWhileStatement":
+    case "ExpressionStatement":
+    case "ReturnStatement":
+    case "ThrowStatement":
+    case "VariableDeclaration":
+      return true;
+    default:
+      return false;
   }
-
-  return concat([
-    lines.slice(lines.firstPos(), codeEnd),
-    ";",
-    lines.slice(codeEnd),
-  ]);
 }
 
-function endsWithExpression(node: unknown) {
-  return (
-    namedTypes.ExpressionStatement.check(node) ||
-    namedTypes.VariableDeclaration.check(node) ||
-    namedTypes.ReturnStatement.check(node) ||
-    namedTypes.ThrowStatement.check(node)
-  );
-}
-
-function lastNonSpaceCharacter(
-  lines: Lines,
-  end = lines.lastPos(),
-): string | void {
-  const pos = { ...end };
-  while (lines.prevPos(pos)) {
+function lastNonSpaceCharacter(lines: Lines): string | void {
+  const pos = lines.lastPos();
+  do {
     const ch = lines.charAt(pos);
     if (/\S/.test(ch)) return ch;
-  }
+  } while (lines.prevPos(pos));
 }
 
 function endsWithBrace(lines: Lines) {

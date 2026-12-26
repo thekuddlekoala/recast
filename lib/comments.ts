@@ -494,7 +494,7 @@ function printTrailingComment(
 // ast-types treats the variables of a loop as a statement, but unlike after
 // other statements, a //-style comment after them would hide the rest of the
 // head.
-function isInLoopHead(path: FastPathInstance) {
+export function isInLoopHead(path: FastPathInstance) {
   const name = path.getName();
   return (
     n.VariableDeclaration.check(path.getValue()) &&
@@ -506,34 +506,17 @@ export function printComments(
   path: FastPathInstance,
   print: PrintFunction,
 ): Lines {
-  const innerLines = print(path);
-  const { leadingParts, trailingParts } = printCommentParts(path, print);
-  if (leadingParts.length === 0 && trailingParts.length === 0) {
-    return innerLines;
-  }
-
-  return concat([...leadingParts, innerLines, ...trailingParts]);
-}
-
-// Prints only what printComments adds after a node.
-export function printTrailingComments(
-  path: FastPathInstance,
-  print: PrintFunction,
-): Lines {
-  return concat(printCommentParts(path, print).trailingParts);
-}
-
-function printCommentParts(path: FastPathInstance, print: PrintFunction) {
   const value = path.getValue();
-  const leadingParts: Lines[] = [];
-  const trailingParts: (string | Lines)[] = [];
+  const innerLines = print(path);
   const comments =
     n.Node.check(value) && types.getFieldValue(value, "comments");
 
   if (!comments || comments.length === 0) {
-    return { leadingParts, trailingParts };
+    return innerLines;
   }
 
+  const leadingParts: Lines[] = [];
+  const trailingParts: (string | Lines)[] = [innerLines];
   const isStatement = n.Statement.check(value) && !isInLoopHead(path);
   let endsWithLineComment = false;
 
@@ -558,5 +541,5 @@ function printCommentParts(path: FastPathInstance, print: PrintFunction) {
     trailingParts.push("\n");
   }
 
-  return { leadingParts, trailingParts };
+  return concat([...leadingParts, ...trailingParts]);
 }

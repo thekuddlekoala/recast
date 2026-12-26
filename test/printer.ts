@@ -374,11 +374,25 @@ describe("printer", function () {
     assert.strictEqual(generic, withoutTrailingSemicolons);
   });
 
-  it("keeps the semicolon of an EmptyStatement that is a body", function () {
+  it("keeps the semicolon at the end of a body", function () {
     const printer = new Printer({ tabWidth: 2 });
-    ["a:\n;", "with (a) ;", "while (a)\n  ;"].forEach(function (code) {
+    [
+      "a:\n;",
+      "with (a) ;",
+      "while (a)\n  ;",
+      "for (; ; )\n  var a = {};",
+    ].forEach(function (code) {
       assert.strictEqual(printer.printGenerically(parse(code)).code, code);
     });
+  });
+
+  it("prints a semicolon in place of a removed body", function () {
+    const ast = parse("while (a) b();\nc();");
+    ast.program.body[0].body = null;
+    assert.strictEqual(
+      new Printer({ tabWidth: 2 }).print(ast).code,
+      "while (a)\n  ;\nc();",
+    );
   });
 
   const importantSemicolons = [

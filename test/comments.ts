@@ -1465,6 +1465,34 @@ function runTestsForParser(parserId: any) {
     );
   });
 
+  pit("adds no semicolon to a clause that ends with a block", function () {
+    [
+      "try {} finally {}",
+      "try {} catch (e) {}",
+      "function f() {}",
+      "while (a) {}",
+    ].forEach(function (code) {
+      const block = b.commentBlock(" one ", false, true);
+      const line = b.commentLine(" one", false, true);
+      [block, line].forEach(function (comment) {
+        const ast = recast.parse(code, { parser });
+        const [clause] = ast.program.body;
+        const lastBlock = clause.finalizer || (clause.handler ?? clause).body;
+        lastBlock.comments = [comment];
+        ast.program.body[0] = b.ifStatement(
+          b.identifier("z"),
+          clause,
+          b.blockStatement([]),
+        );
+        const printedComment = comment === block ? "/* one */" : "// one";
+        assert.strictEqual(
+          recast.print(ast, { tabWidth: 2 }).code,
+          `if (z)\n  ${code}${printedComment}\nelse {}`,
+        );
+      });
+    });
+  });
+
   pit("adds a finally clause after a // comment", function () {
     const ast = recast.parse("try {\n  a();\n} // one\ncatch (e) {}", {
       parser,
